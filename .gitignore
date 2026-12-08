@@ -32,3 +32,9 @@ signing/
 *.log
 *.b64
 cur_pid.txt
+
+# Local dev env (per-machine SDK paths)
+scripts/dev.local.env
+
+# Icon backup (original upstream icons kept locally, tracked copies live in AppScope/entry)
+icon-original-backup-*/

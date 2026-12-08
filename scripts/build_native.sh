@@ -15,6 +15,21 @@ if [[ -n "$CRAFT_I18N_DIR" ]]; then
 else
   echo "WARN: craft-i18n checkout not found (external/craft-i18n); the interface will be English only" >&2
 fi
+# 界面 CJK 字体（0.20.1 起必须）：上游 crates/ui-egui/build.rs 经 craft-fonts-build 读 CRAFT_FONTS_DIR，
+# 把 manifest 里 role=`ui` 的 CJK 面裁剪到 zh-hans/zh-hant 译文用字后内嵌进界面字体栈。鸿蒙没有
+# fontconfig，craft 运行时的按需 CJK 发现（linux_cjk_files）只认硬编码 /usr/share/fonts 路径与
+# fc-match，既找不到 $HOME/.fonts 也没有 fc-match——不内嵌则界面中文全是方块。未设或 manifest 缺失
+# 时构建告警并退回纯拉丁。Windows/MSYS 同样须传带盘符绝对路径（pwd -W）。
+CRAFT_FONTS_DIR="${CRAFT_FONTS_DIR:-}"
+if [[ -z "$CRAFT_FONTS_DIR" && -d "$ROOT/external/craft-fonts" && -f "$ROOT/external/craft-fonts/fonts/manifest.txt" ]]; then
+  CRAFT_FONTS_DIR="$(cd "$ROOT/external/craft-fonts" && { pwd -W 2>/dev/null || pwd; })"
+fi
+if [[ -n "$CRAFT_FONTS_DIR" ]]; then
+  export CRAFT_FONTS_DIR
+  echo "CRAFT_FONTS_DIR=$CRAFT_FONTS_DIR"
+else
+  echo "WARN: craft-fonts checkout not found (external/craft-fonts); Chinese UI will render as boxes" >&2
+fi
 SDK="${WORDCRAFT_NATIVE_SDK:-${DEVECO_SDK_HOME:-${HOS_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}}/default/openharmony/native}"
 # CI SDK locations may already point at openharmony, or at its native directory.
 if [[ ! -d "$SDK/llvm" ]]; then

@@ -1,8 +1,10 @@
 //! 鸿蒙专属 FFI 边界。编辑器与全部文档处理逻辑保持在安全 Rust 上游。
 //!
 //! 与 solidcraft 同构：wordcraft 的 `WordApp` 已把宿主缝直接暴露为
-//! `new(Session, Services)` / `logic(ctx)` / `raw_input_hook(ctx, raw)` / `ui(ui)` / `run(id, params)`，
-//! 无需 patch 上游 ui-egui。与 solidcraft 的关键差异：WordApp 是**纯 egui 渲染**
+//! `new(Session, Services)` / `logic(ctx)` / `frame_input(out)` / `ui(ui)` / `run(id, params)`，
+//! 无需 patch 上游 ui-egui。v0.20.1 起上游移除了 `raw_input_hook`，原始输入改经
+//! `craft::ui::shell::embed::before_input` 通道（与上游桌面驱动同构）。
+//! 与 solidcraft 的关键差异：WordApp 是**纯 egui 渲染**
 //! （没有 3D 视口回调 / 没有 `set_wgpu`），所以渲染层不需要深度/模板附件。
 #![allow(clippy::needless_lifetimes)]
 mod appearance;
@@ -10,25 +12,22 @@ mod bridge;
 mod display_color;
 mod file_open;
 mod form_factor;
+mod host_files;
 mod input;
 mod locale;
 mod render;
 
 use serde::Deserialize;
-use wordcraft_ui_egui::{theme, WordApp};
+use wordcraft_ui_egui::WordApp;
 use wordcraft_ui_egui::Services;
 use std::{
-    pin::Pin,
     sync::{
         OnceLock,
         mpsc,
         atomic::{AtomicI8, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
-use std::sync::Arc;
-use std::sync::Mutex;
 
 /// 把 `log` crate 的记录转到 hilog：wgpu-hal 的 EGL 诊断（平台选择 / surface 创建 / swap 失败）
 /// 默认没有 logger 就会被丢掉，设备上完全看不见。
@@ -358,12 +357,22 @@ unsafe extern "C" {
 fn worker(config: Config, rx: mpsc::Receiver<Message>) {
     bridge::notify(0, "stage", "Rust worker entered", &[]);
     let ctx = egui::Context::default();
-    // 界面字体：按语言挑 CJK 面。纯 egui 渲染，无 3D 视口。
-    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        theme::install_fonts_language_with(&ctx, true, false, false, false);
-    })) {
-        let _ = e;
-        bridge::notify(0, "diagnostic", "ui fonts install skipped", &[]);
+    // v0.20.1 起 WordApp 的 UI 构建在 craft 框架上：先把运行时与 UI 字体安装进 egui 上下文
+    //（与上游桌面驱动同构：`embed::install` = 运行时安装 + 字体栈）。语言跟随系统区域；
+    // CJK 面由框架按 lang 提供。窗口系统用 `NoWindows`：鸿蒙窗口/输入由 ArkTS 宿主自管。
+    let lang = wordcraft_ui_egui::i18n::Lang::from_pref("");
+    let install = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let spec = craft::ui::InstallSpec::new(
+            craft::host::target::ShellInfo::current(),
+            std::sync::Arc::new(craft::window::system::NoWindows),
+        )
+        .app_id(wordcraft_ui_egui::os_window::app_id());
+        craft::ui::shell::embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang))
+    }));
+    match install {
+        Ok(Ok(_)) => bridge::notify(0, "diagnostic", "craft runtime installed", &[]),
+        Ok(Err(e)) => bridge::notify(0, "diagnostic", &format!("craft runtime install failed: {e:?}"), &[]),
+        Err(_) => bridge::notify(0, "diagnostic", "craft runtime install panicked", &[]),
     }
     let form = form_factor::Form::new(&config.device_type, config.width_vp);
     bridge::notify(
@@ -380,7 +389,17 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
     let region = wordcraft_engine::Region::default();
     let mut session = wordcraft_engine::Session::new(wordcraft_engine::blank_document(&region));
     session.system_region = region;
-    let mut app = WordApp::new(session, services(&config.files));
+    // v0.20.1 起文件打开/保存走 `Host.files()`（`Files` trait 工单流），不再经 Services 回调；
+    // `HmosFiles` 把工单路由到 ArkTS 选择器（见 host_files.rs）。i18n 目录与语言同 WordApp
+    // 默认宿主对齐，另把界面语言显式交给系统区域解析。
+    let host = std::sync::Arc::new(
+        craft::host::Host::builder(wordcraft_ui_egui::APP)
+            .files(std::sync::Arc::new(host_files::HmosFiles::default()))
+            .i18n(wordcraft_ui_egui::i18n::catalogs())
+            .lang(lang.craft_lang())
+            .build(),
+    );
+    let mut app = WordApp::new(session, services()).with_host(host);
     bridge::notify(0, "stage", "editor ready", &[]);
 
     // 起始逻辑帧（无用户输入）：让 app 在宿主登记后先跑一次 logic。
@@ -546,8 +565,10 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
                         viewport.focused = Some(true);
                         // 关窗不再向 egui 推 ViewportEvent::Close：wordcraft 的关闭由
                         // close_requested()/quit_requested 驱动（见下方 close 门控）。
-                        // wordcraft 的宿主缝：raw_input_hook 需要 ctx（solidcraft 的 raw_input_hook 只收 raw）。
-                        app.raw_input_hook(&ctx, &mut raw);
+                        // v0.20.1 起 raw_input_hook 被上游移除，输入改经 craft 框架的 embed 通道：
+                        // before_input 把运行时收集的命令状态交给 app.frame_input，app 返回的 FrameInput
+                        // 再交回运行时。与上游 apps/wordcraft/src/main.rs 的 before_input 同构。
+                        craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
                         let output = editor_frame(&ctx, &mut app, raw);
                         for command in &output.platform_output.commands {
                             if let egui::OutputCommand::OpenUrl(url) = command {
@@ -638,35 +659,13 @@ fn editor_frame(
     })
 }
 
-/// 文件服务（OHOS 宿主与桌面不同的关键点在 save）：
-/// - open：ArkTS 把 picker 授权文件落到沙箱 `.inbox`，回传**真实文件系统路径**；Rust `std::fs` 按路径读。
-/// - save：ArkTS 弹 `DocumentViewPicker.save()` 回传用户所选 **file:// URI**（用户可见位置）。
-///   OHOS 沙箱外 URI 无法 `std::fs` 直写，故置位 `download` 让上游把 `file.save` 路由到 `host_save`
-///   （上游 `commands.rs`：仅当 `download.is_some()` 才进该分支），再由 ArkTS 经
-///   `fileIo.openSync(uri)+writeSync` 落盘。本宿主的 `download` 闭包不会执行（host_save 优先）。
+/// 文件服务：v0.20.1 起打开/保存已迁到 `Host.files()`（`craft::host::Files` trait 工单流）——
+/// 见 `host_files.rs` 的 `HmosFiles`：pick/save 工单由独立线程经 ArkTS 桥（'open'/'save'/'hostsave'）
+/// 完成，结果以 `Picked` 回投工单表。`Services` 其余字段（print/templates_dir/intake 等）
+/// 鸿蒙宿主全部留默认。
 #[cfg(target_env = "ohos")]
-fn services(files: &str) -> Services {
-    let mut s = Services::default();
-    let files = files.to_string();
-    s.pick_open = Some(Box::new({
-        let files = files.clone();
-        move |_what: &str| file_picker("open", &files)
-    }));
-    // save 选位：回传 picker 的 URI 作为上游「保存路径」；真正写盘在 host_save。
-    s.pick_save = Some(Box::new({
-        move |name: &str| file_picker("save", name)
-    }));
-    // 仅作分支开关：把 file.save/saveAs/export 交给 host_save（OHOS 须由宿主经 fd 写沙箱外 URI）。
-    s.download = Some(Box::new(|_name: &str, _bytes: &[u8]| Ok(())));
-    // host_save(name=URI, bytes, save_as)：把字节交给 ArkTS 写到用户所选 URI。
-    s.host_save = Some(Box::new(move |name: &str, bytes: &[u8], _save_as: bool| {
-        match bridge::request("hostsave", name, bytes) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
-    }));
-    // show_in_folder 等桌面服务鸿蒙首版留空（None）。
-    s
+fn services() -> Services {
+    Services::default()
 }
 
 /// 把落沙箱的文件路径交给上游 `open_file`。`into` 传 `None`：在当前活动文档的窗口打开
@@ -677,74 +676,6 @@ fn open_into_app(app: &mut WordApp, path: &str) {
         Ok(_) => log::info!("[wc] open_file ok: {path}"),
         Err(e) => log::warn!("[wc] open_file failed for {path}: {e}"),
     }
-}
-
-/// 文件选择器：在独立线程里同步向 ArkTS 请求文件，拿到沙箱路径后交给上游 open/save 逻辑。
-#[cfg(target_env = "ohos")]
-fn file_picker(kind: &str, text: &str) -> Option<String> {
-    struct Inner {
-        value: Mutex<Option<Option<String>>>,
-        waker: Mutex<Option<Waker>>,
-    }
-    impl Wake for Inner {
-        fn wake(self: Arc<Self>) {
-            if let Some(w) = self.waker.lock().unwrap().take() {
-                w.wake();
-            }
-        }
-    }
-    struct Answer {
-        inner: Arc<Inner>,
-    }
-    impl std::future::Future for Answer {
-        type Output = Option<String>;
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            if let Some(v) = self.inner.value.lock().unwrap().take() {
-                return Poll::Ready(v);
-            }
-            *self.inner.waker.lock().unwrap() = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-    let inner = Arc::new(Inner {
-        value: Mutex::new(None),
-        waker: Mutex::new(None),
-    });
-    let answer = Answer { inner: inner.clone() };
-    let kind = kind.to_string();
-    let text = text.to_string();
-    let join = std::thread::spawn(move || {
-        log::info!("[wc] file_picker request kind={kind} text={text:?}");
-        let path = match bridge::request(&kind, &text, &[]) {
-            // ArkTS 已在沙箱准备好文件；直接把回传路径交给上游 open/save 逻辑。
-            Ok((name, _bytes)) if !name.is_empty() => Some(name),
-            Ok((name, _bytes)) => {
-                log::warn!("[wc] file_picker kind={kind} returned an empty name (len={})", name.len());
-                None
-            }
-            Err(e) => {
-                // 用户在系统选择器点「取消」时，ArkTS 以 "cancelled" 回传（个别设备/版本可能是
-                // "The user canceled" 之类带 cancel 字样）——这是正常流程，不是错误：只返回 None
-                // （wordcraft 视为取消），切勿 notify error，否则 ArkTS 会弹「原生运行错误」框。
-                let lower = e.to_ascii_lowercase();
-                if lower == "cancelled" || lower.contains("cancel") {
-                    log::info!("[wc] file_picker kind={kind} cancelled by user ({e})");
-                } else {
-                    log::warn!("[wc] file_picker kind={kind} failed: {e}");
-                    bridge::notify(0, "error", &e, &[]);
-                }
-                None
-            }
-        };
-        log::info!("[wc] file_picker kind={kind} resolved path={path:?}");
-        *inner.value.lock().unwrap() = Some(path);
-        Arc::clone(&inner).wake();
-    });
-    // Answer 在 worker 写入 inner.value 时即就绪，其 Output 已是 Option<String>，
-    // 直接阻塞取回路径；再 join worker 线程确保其退出（清理）。
-    let path = pollster::block_on(answer);
-    let _ = join.join();
-    path
 }
 
 #[cfg(not(target_env = "ohos"))]

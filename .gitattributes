@@ -1,0 +1,12 @@
+# 换行锁定：翻译 TSV / 脚本 / 源码必须保持 LF
+# （craft-i18n catalog.rs parse_row 拒绝控制字符，CRLF 的 \r 会导致整行被拒、翻译失效）
+*.tsv text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.json5 text eol=lf
+*.ets text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf

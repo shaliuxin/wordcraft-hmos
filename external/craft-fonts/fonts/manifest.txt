@@ -1,0 +1,8 @@
+# WordCraft HarmonyOS port — craft-fonts manifest (CRAFT_FONTS_DIR).
+# Format (craft-libs fonts-build, 8 or 9 fields separated by " | "):
+#   family | style | file | scripts | licence | licence file | sha256 | source [| role]
+# The ninth field `ui` marks this as an interface face: the build cuts it to the characters
+# of the zh-hans/zh-hant translation catalogs so the Chinese UI renders without a system
+# fontconfig (absent on HarmonyOS). Noto Sans CJK SC (OFL-1.1) carries full Simplified-
+# Chinese (Hans) glyphs and also serves Traditional (Hant) and Latin.
+Noto Sans CJK SC | Regular | fonts/noto-sans-cjk-sc/NotoSansCJKsc-Regular.otf | Hans,Latn | OFL-1.1 | fonts/noto-sans-cjk-sc/OFL.txt | 2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b | https://github.com/notofonts/noto-cjk/tree/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese | ui
