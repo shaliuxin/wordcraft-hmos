@@ -139,6 +139,36 @@ struct Index {
     return true;
   }
 
+  // 硬件键盘转发（物理/蓝牙键盘）：此前 ArkTS 层没有任何 onKeyEvent 接线，物理键盘的原始
+  // 按键事件（含退格）到达窗口后被系统静默丢弃——表现为「能输入文字（走 IME insertText），
+  // 但退格删不掉」。此处只转发删除类功能键（2055 KEYCODE_DEL 退格、2071 KEYCODE_FORWARD_DEL
+  // 前向删除，SDK @ohos.multimodalInput.keyCode 官方值）；可打印字符仍走 IME insertText 链路，
+  // 避免与硬件路径双份输入。恒返回 false（不消费），不影响系统/输入法自身处理。
+  private handleHardwareKey(event: KeyEvent): boolean {
+    if (!this.alive) {
+      return false;
+    }
+    const code: number = event.keyCode;
+    const isDown: boolean = (event.type === KeyType.Down);
+    const isUp: boolean = (event.type === KeyType.Up);
+    if ((code === 2055 || code === 2071) && (isDown || isUp)) {
+      // action 0 = 按下、1 = 抬起（与 onBackPress 及 Rust input.rs "key" 分支约定一致）。
+      console.info(`WordCraft hwkey ${code} ${isDown ? 'down' : 'up'}`);
+      native.input(JSON.stringify({ kind: 'key', code, action: (isDown ? 0 : 1), text: '', ctrl: false, shift: false, alt: false }));
+    } else if (isDown) {
+      // 诊断：2in1 上物理键盘字符键可能被系统层拦截改走 IME insertText 链路，
+      // 若该链路未建立字符会被静默吞掉（「首次打开无法输入」的疑似断点）。
+      // 记录所有到达 onKeyEvent 的按键，验证字符实际走哪条路径。
+      console.info(`WordCraft hwkey other code=${code} text=${event.keyText}`);
+      // 兜底：可打印字符经硬件路径以 commit 转发，绕开 IME 黑盒。
+      const ch: string = event.keyText;
+      if (ch.length > 0) {
+        this.sendIme('commit', ch);
+      }
+    }
+    return false;
+  }
+
   private async initializeHost(generation: number): Promise<void> {
     try {
       let scale: number = this.getUIContext().vp2px(1);
@@ -230,6 +260,7 @@ struct Index {
       this.writeSave(id, request.text, data);
     } else if (request.kind === 'ime') {
       // Rust 通知：egui 文本字段获得/失去焦点 → 弹起/收起软键盘。
+      console.info(`WordCraft IME notify: ${request.text}`);
       this.setImeKeyboard(request.text === 'show');
     }
   }
@@ -260,18 +291,36 @@ struct Index {
     try {
       // insertText = 已确认上屏文本；setPreviewText = 拼音组合态；finishTextPreview = 组合结束；
       // deleteLeft = 退格（组合态内由键盘自行处理）；sendFunctionKey = 回车；sendKeyboardStatus = 显隐。
-      controller.on('insertText', (text: string): void => { this.sendIme('commit', text); });
+      // insertText（上屏确定）即意味组合结束：在此复位组合标记做兜底——若某输入法流程缺
+      // finishTextPreview，imeInComposition 会卡在 true，之后所有 deleteLeft 都被闸门拦掉
+      // （「能打字但退格无效」的软键盘侧断点）。
+      controller.on('insertText', (text: string): void => {
+        console.info(`WordCraft IME insertText: ${text}`);
+        this.imeInComposition = false;
+        this.sendIme('commit', text);
+      });
       controller.on('setPreviewText', (text: string, _range: inputMethod.Range): void => {
+        console.info(`WordCraft IME preview: ${text}`);
         this.imeInComposition = (text.length > 0);
         this.sendIme('preedit', text);
       });
-      controller.on('finishTextPreview', (): void => { this.imeInComposition = false; this.sendIme('preedit', ''); });
+      controller.on('finishTextPreview', (): void => {
+        console.info('WordCraft IME finishTextPreview');
+        this.imeInComposition = false;
+        this.sendIme('preedit', '');
+      });
       controller.on('deleteLeft', (length: number): void => {
+        console.info(`WordCraft IME deleteLeft: ${length}`);
         if (!this.imeInComposition) { this.sendIme('delete', String(length)); }
       });
-      controller.on('sendFunctionKey', (_key: inputMethod.FunctionKey): void => { this.sendIme('enter', ''); });
+      controller.on('sendFunctionKey', (_key: inputMethod.FunctionKey): void => {
+        console.info('WordCraft IME sendFunctionKey');
+        this.sendIme('enter', '');
+      });
       controller.on('sendKeyboardStatus', (status: inputMethod.KeyboardStatus): void => {
-        this.imeShown = (status === inputMethod.KeyboardStatus.SHOW);
+        const shown = (status === inputMethod.KeyboardStatus.SHOW);
+        console.info(`WordCraft IME keyboardStatus: ${shown ? 'SHOW' : 'HIDE'}`);
+        this.imeShown = shown;
       });
       this.imeBound = true;
       console.info('WordCraft IME listeners bound');
@@ -292,6 +341,7 @@ struct Index {
     if (show) {
       try {
         this.getUIContext().getFocusController().requestFocus('wordcraft-ime-anchor');
+        console.info('WordCraft IME anchor focus OK');
       } catch (error) {
         console.warn(`WordCraft IME anchor focus failed: ${(error as Error).message}`);
       }
@@ -502,11 +552,14 @@ struct Index {
         .opacity(0)
         .hitTestBehavior(HitTestMode.None)
         .onBlur((): void => {
-          if (this.imeAttached) {
-            this.imeAttached = false;
-            this.imeShown = false;
-            console.info('WordCraft IME anchor blurred, binding reset');
-          }
+          console.info('WordCraft IME anchor blurred');
+          // 锚点失焦后 IME 绑定状态已失效；下一次 Rust 发 "show" 时必须重新走
+          // requestFocus + attach，否则 attach 会挂在一个已失焦的组件上。
+          this.imeAttached = false;
+          this.imeShown = false;
+        })
+        .onFocus((): void => {
+          console.info('WordCraft IME anchor focused');
         })
       if (this.startupVisible) {
         Column() {
@@ -536,5 +589,8 @@ struct Index {
         }.padding(24).backgroundColor('#DD262626').borderRadius(8).width('80%')
       }
     }.width('100%').height('100%').backgroundColor('#262626')
+      // 硬件键盘事件在页面根捕获：焦点无论落在 XComponent 还是 IME 锚点上，按键事件都会
+      // 从聚焦组件冒泡到 Stack，这里统一转发删除类键给 Rust（见 handleHardwareKey）。
+      .onKeyEvent((event: KeyEvent): boolean => this.handleHardwareKey(event))
   }
 }

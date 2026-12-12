@@ -385,9 +385,15 @@ fn worker(config: Config, rx: mpsc::Receiver<Message>) {
         &[],
     );
 
-    // wordcraft 没有 `Session::default()`：首个空白文档按系统区域定纸张（`blank_document(&region)`）。
+    // wordcraft 没有 `Session::default()`：首个空白文档按系统区域定纸张。
+    // v0.21.0 起上游 `blank_document` 降为 `pub(crate)`、跨 crate 不可调用，
+    // 改用公开 API 内联同一逻辑（`doc::Document::new()` + 按 `region.paper()` 设页面宽高），行为不变。
     let region = wordcraft_engine::Region::default();
-    let mut session = wordcraft_engine::Session::new(wordcraft_engine::blank_document(&region));
+    let mut doc = wordcraft_engine::doc::Document::new();
+    let (_, page_w, page_h) = region.paper();
+    doc.last_section.page_w = page_w;
+    doc.last_section.page_h = page_h;
+    let mut session = wordcraft_engine::Session::new(doc);
     session.system_region = region;
     // v0.20.1 起文件打开/保存走 `Host.files()`（`Files` trait 工单流），不再经 Services 回调；
     // `HmosFiles` 把工单路由到 ArkTS 选择器（见 host_files.rs）。i18n 目录与语言同 WordApp

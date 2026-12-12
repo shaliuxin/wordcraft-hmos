@@ -79,7 +79,6 @@ pub struct GpuRender {
     pub queue: wgpu::Queue,
     pub renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
     pub config: wgpu::SurfaceConfiguration,
-    pub adapter: wgpu::Adapter,
     pub instance: wgpu::Instance,
     pub window: Option<Arc<Window>>,
     pub color: crate::display_color::DisplayColor,
@@ -164,28 +163,12 @@ impl GpuRender {
             queue,
             renderer,
             config,
-            adapter,
             instance,
             window: Some(window),
             color,
             depth_view: Some(depth_view),
             depth_size,
         })
-    }
-
-    pub fn egui_render_state(&self) -> egui_wgpu::RenderState {
-        // egui 0.37 的 RenderState 比 0.36 精简：只保留 7 个字段
-        // （msaa/surface_config/device_lost 在 0.37 已并入 RendererOptions 或内部处理）。
-        egui_wgpu::RenderState {
-            adapter: self.adapter.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            available_adapters: vec![self.adapter.clone()],
-            instance: self.instance.clone(),
-            device: self.device.clone(),
-            queue: self.queue.clone(),
-            target_format: self.config.format,
-            renderer: self.renderer.clone(),
-        }
     }
 
     pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -418,10 +401,6 @@ impl Render {
         if let Some(gpu) = self.gpu.take() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(gpu)));
         }
-    }
-
-    pub fn egui_render_state(&self) -> Option<egui_wgpu::RenderState> {
-        self.gpu.as_ref().map(GpuRender::egui_render_state)
     }
 
     pub fn bind(&mut self, window: Window, w: u32, h: u32) -> Result<(), String> {
