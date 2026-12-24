@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-CL = Path(r"C:\Users\mingh\.cargo\git\checkouts\craft-libs-d830b991a08c6c3d\ad10c35\crates")
+CL = Path(r"C:\Users\mingh\.cargo\git\checkouts\craft-libs-d830b991a08c6c3d\c09cc99\crates")
 IR = Path(r"C:\Users\mingh\WorkBuddy\2026-11-04-22-01-17\wordcraft-hmos\external\craft-i18n\locales")
 
 CRATES = [
